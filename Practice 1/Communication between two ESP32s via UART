@@ -1,0 +1,546 @@
+import bluetooth
+import time
+import _thread
+
+# ==========================================
+# CONFIGURACIÓN
+# ==========================================
+
+ble = bluetooth.BLE()
+ble.active(True)
+
+NOMBRE_BUSCADO = "ESP32_A"
+
+UART_SERVICE_UUID = bluetooth.UUID(
+    "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+)
+
+UART_TX_UUID = bluetooth.UUID(
+    "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+)
+
+UART_RX_UUID = bluetooth.UUID(
+    "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+)
+
+# ==========================================
+# VARIABLES
+# ==========================================
+
+direccion_encontrada = None
+tipo_direccion = None
+
+conexion = None
+
+tx_remoto = None
+rx_remoto = None
+
+buscando = False
+conectado = False
+
+
+# ==========================================
+# EVENTOS BLUETOOTH
+# ==========================================
+
+def irq(event, data):
+
+    global direccion_encontrada
+    global tipo_direccion
+    global conexion
+    global tx_remoto
+    global rx_remoto
+    global conectado
+
+    # ------------------------------
+    # DISPOSITIVO ENCONTRADO
+    # ------------------------------
+
+    if event == 5:
+
+        addr_type, addr, adv_type, rssi, adv_data = data
+
+        # Convertir dirección a bytes
+        direccion = bytes(addr)
+
+        # Buscar nombre dentro del anuncio
+        if NOMBRE_BUSCADO.encode() in bytes(adv_data):
+
+            direccion_encontrada = direccion
+            tipo_direccion = addr_type
+
+            print()
+            print("ESP32_A encontrado.")
+
+
+    # ------------------------------
+    # FIN DEL ESCANEO
+    # ------------------------------
+
+    elif event == 6:
+
+        pass
+
+
+    # ------------------------------
+    # CONEXIÓN REALIZADA
+    # ------------------------------
+
+    elif event == 7:
+
+        conexion, addr_type, addr = data
+
+        conectado = True
+
+        print()
+        print("==============================")
+        print("CONECTADO CON ESP32_A")
+        print("==============================")
+
+
+        # Buscar servicios
+        ble.gattc_discover_services(
+            conexion,
+            UART_SERVICE_UUID
+        )
+
+
+    # ------------------------------
+    # DESCONEXIÓN
+    # ------------------------------
+
+    elif event == 8:
+
+        conectado = False
+        conexion = None
+
+        print()
+        print("==============================")
+        print("DESCONECTADO")
+        print("==============================")
+
+
+    # ------------------------------
+    # SERVICIO ENCONTRADO
+    # ------------------------------
+
+    elif event == 9:
+
+        conn_handle, start_handle, end_handle, uuid = data
+
+        if uuid == UART_SERVICE_UUID:
+
+            print("Servicio UART encontrado.")
+
+            ble.gattc_discover_characteristics(
+                conn_handle,
+                start_handle,
+                end_handle
+            )
+
+
+    # ------------------------------
+    # CARACTERÍSTICA ENCONTRADA
+    # ------------------------------
+
+    elif event == 11:
+
+        conn_handle, def_handle, value_handle, properties, uuid = data
+
+        if uuid == UART_TX_UUID:
+
+            tx_remoto = value_handle
+
+            print("TX encontrado.")
+
+        elif uuid == UART_RX_UUID:
+
+            rx_remoto = value_handle
+
+            print("RX encontrado.")
+
+
+    # ------------------------------
+    # DESCUBRIMIENTO DE CARACTERÍSTICAS TERMINADO
+    # ------------------------------
+
+    elif event == 12:
+
+        conn_handle, status = data
+
+        if tx_remoto is not None:
+
+            # Buscar descriptor CCCD
+            ble.gattc_discover_descriptors(
+                conn_handle,
+                tx_remoto + 1,
+                tx_remoto + 5
+            )
+
+
+    # ------------------------------
+    # DESCRIPTOR ENCONTRADO
+    # ------------------------------
+
+    elif event == 13:
+
+        conn_handle, dsc_handle, uuid = data
+
+        # CCCD
+        if uuid == bluetooth.UUID(0x2902):
+
+            # Activar notificaciones
+            ble.gattc_write(
+                conn_handle,
+                dsc_handle,
+                b"\x01\x00",
+                1
+            )
+
+            print("Notificaciones activadas.")
+            print("CHAT LISTO.")
+            print()
+
+
+    # ------------------------------
+    # MENSAJE RECIBIDO
+    # ------------------------------
+
+    elif event == 18:
+
+        conn_handle, value_handle, datos = data
+
+        try:
+
+            mensaje = bytes(datos).decode("utf-8")
+
+            print()
+            print("ESP32 A:", mensaje)
+            print("TÚ: ", end="")
+
+        except:
+
+            print()
+            print("Error al recibir mensaje.")
+
+
+ble.irq(irq)
+
+
+# ==========================================
+# BUSCAR ESP32 A
+# ==========================================
+
+def buscar():
+
+    global direccion_encontrada
+
+    direccion_encontrada = None
+
+    print()
+    print("Buscando ESP32_A...")
+
+    ble.gap_scan(
+        5000,
+        30000,
+        30000
+    )
+
+    # Esperar al escaneo
+    time.sleep(6)
+
+
+# ==========================================
+# CONECTAR
+# ==========================================
+
+def conectar():
+
+    global direccion_encontrada
+
+    if direccion_encontrada is not None:
+
+        print("Conectando...")
+
+        ble.gap_connect(
+            tipo_direccion,
+            direccion_encontrada
+        )
+
+        return True
+
+    return False
+
+
+# ==========================================
+# HILO PARA ENVIAR
+# ==========================================
+
+def enviar():
+
+    while True:
+
+        if conectado and rx_remoto is not None:
+
+            mensaje = input("TÚ: ")
+
+            if mensaje:
+
+                try:
+
+                    ble.gattc_write(
+                        conexion,
+                        rx_remoto,
+                        mensaje.encode("utf-8"),
+                        1
+                    )
+
+                except Exception as e:
+
+                    print()
+                    print("Error al enviar:", e)
+
+        else:
+
+            time.sleep(1)
+
+
+# ==========================================
+# INICIO
+# ==========================================
+
+print()
+print("==============================")
+print("       ESP32 BLUETOOTH")
+print("==============================")
+print("Buscando:", NOMBRE_BUSCADO)
+print("==============================")
+
+
+# Buscar
+buscar()
+
+
+# Conectar
+if not conectar():
+
+    print()
+    print("No se encontró ESP32_A.")
+    print("Comprueba que el otro ESP32 esté encendido.")
+
+else:
+
+    # Iniciar envío
+    _thread.start_new_thread(enviar, ())
+
+
+# Mantener funcionando
+while True:
+
+    time.sleep(1)
+
+
+
+
+
+
+
+import bluetooth
+import time
+import sys
+import select
+import struct
+from machine import Pin
+from micropython import const
+
+# Códigos de eventos IRQ
+_IRQ_CENTRAL_CONNECT = const(1)
+_IRQ_CENTRAL_DISCONNECT = const(2)
+_IRQ_GATTS_WRITE = const(3)
+_IRQ_SCAN_RESULT = const(5)
+_IRQ_SCAN_DONE = const(6)
+_IRQ_PERIPHERAL_CONNECT = const(7)
+_IRQ_PERIPHERAL_DISCONNECT = const(8)
+_IRQ_GATTC_SERVICE_RESULT = const(9)
+_IRQ_GATTC_CHARACTERISTIC_RESULT = const(11)
+_IRQ_GATTC_CHARACTERISTIC_DONE = const(12)
+_IRQ_GATTC_NOTIFY = const(18)
+
+_UART_SERVICE_UUID = bluetooth.UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+_UART_RX_UUID = bluetooth.UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+_UART_TX_UUID = bluetooth.UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+
+_UART_TX = (_UART_TX_UUID, bluetooth.FLAG_NOTIFY)
+_UART_RX = (_UART_RX_UUID, bluetooth.FLAG_WRITE | bluetooth.FLAG_WRITE_NO_RESPONSE)
+_UART_SERVICE = (_UART_SERVICE_UUID, (_UART_TX, _UART_RX))
+
+NAME = "ESP32-Chat"
+
+led = Pin(2, Pin.OUT)
+
+# ==========================================
+# VARIABLE donde queda guardado el número recibido
+# ==========================================
+numero_recibido = None
+
+def parpadear(veces):
+    for _ in range(veces):
+        led.value(1)
+        time.sleep(0.3)
+        led.value(0)
+        time.sleep(0.3)
+
+def procesar_mensaje(mensaje):
+    global numero_recibido
+    if mensaje.isdigit():
+        numero_recibido = int(mensaje)   # <-- aquí se guarda como variable
+        print(f"\nOtro> {numero_recibido} (guardado en 'numero_recibido')")
+        parpadear(numero_recibido)
+    else:
+        print("\nOtro> ", mensaje)
+
+def decode_name(adv_data):
+    i = 0
+    while i + 1 < len(adv_data):
+        length = adv_data[i]
+        if length == 0:
+            break
+        ad_type = adv_data[i + 1]
+        if ad_type in (0x08, 0x09):
+            return bytes(adv_data[i + 2: i + 1 + length]).decode("utf-8")
+        i += 1 + length
+    return ""
+
+def advertising_payload(name):
+    payload = bytearray()
+    def _append(adv_type, value):
+        nonlocal payload
+        payload += bytes((len(value) + 1, adv_type)) + value
+    _append(0x01, bytes([0x06]))   # Flags
+    _append(0x09, name.encode())   # Solo el nombre (sin UUID, para no pasar los 31 bytes)
+    return payload
+
+
+class ChatBLE:
+    def __init__(self):
+        self.ble = bluetooth.BLE()
+        self.ble.active(True)
+        self.ble.irq(self._irq)
+
+        ((self._tx_handle, self._rx_handle),) = self.ble.gatts_register_services((_UART_SERVICE,))
+
+        self.role = None
+        self.conn_handle = None
+
+        self._c_tx_handle = None
+        self._c_rx_handle = None
+        self._target_addr_type = None
+        self._target_addr = None
+
+        self._payload = advertising_payload(NAME)
+
+    def start(self):
+        print("Buscando otro ESP32 y anunciándome al mismo tiempo...")
+        self.ble.gap_advertise(500000, adv_data=self._payload)
+        self.ble.gap_scan(4000, 30000, 30000)
+
+    def _irq(self, event, data):
+        if event == _IRQ_CENTRAL_CONNECT:
+            if self.role is None:
+                conn_handle, _, _ = data
+                self.role = "server"
+                self.conn_handle = conn_handle
+                self.ble.gap_scan(None)
+                print("\n[Conectado como SERVIDOR]\n")
+
+        elif event == _IRQ_CENTRAL_DISCONNECT:
+            print("\n[Desconectado]")
+            self.role = None
+            self.conn_handle = None
+            self.start()
+
+        elif event == _IRQ_GATTS_WRITE:
+            conn_handle, value_handle = data
+            if value_handle == self._rx_handle:
+                mensaje = self.ble.gatts_read(self._rx_handle).decode("utf-8").strip()
+                procesar_mensaje(mensaje)
+
+        elif event == _IRQ_SCAN_RESULT:
+            addr_type, addr, adv_type, rssi, adv_data = data
+            if decode_name(adv_data) == NAME:
+                self._target_addr_type = addr_type
+                self._target_addr = bytes(addr)
+                self.ble.gap_scan(None)
+
+        elif event == _IRQ_SCAN_DONE:
+            if self.role is None and self._target_addr:
+                self.ble.gap_connect(self._target_addr_type, self._target_addr)
+
+        elif event == _IRQ_PERIPHERAL_CONNECT:
+            if self.role is None:
+                conn_handle, _, _ = data
+                self.role = "client"
+                self.conn_handle = conn_handle
+                self.ble.gap_advertise(None)
+                self.ble.gattc_discover_services(conn_handle)
+
+        elif event == _IRQ_PERIPHERAL_DISCONNECT:
+            print("\n[Desconectado]")
+            self.role = None
+            self.conn_handle = None
+            self._c_tx_handle = None
+            self._c_rx_handle = None
+            self.start()
+
+        elif event == _IRQ_GATTC_SERVICE_RESULT:
+            conn_handle, start_handle, end_handle, uuid = data
+            if uuid == _UART_SERVICE_UUID:
+                self.ble.gattc_discover_characteristics(conn_handle, start_handle, end_handle)
+
+        elif event == _IRQ_GATTC_CHARACTERISTIC_RESULT:
+            conn_handle, def_handle, value_handle, properties, uuid = data
+            if uuid == _UART_RX_UUID:
+                self._c_rx_handle = value_handle
+            elif uuid == _UART_TX_UUID:
+                self._c_tx_handle = value_handle
+
+        elif event == _IRQ_GATTC_CHARACTERISTIC_DONE:
+            if self._c_tx_handle is not None and self._c_rx_handle is not None:
+                self.ble.gattc_write(self.conn_handle, self._c_tx_handle + 1, struct.pack("<h", 1), 1)
+                print("\n[Conectado como CLIENTE]\n")
+
+        elif event == _IRQ_GATTC_NOTIFY:
+            conn_handle, value_handle, notify_data = data
+            if value_handle == self._c_tx_handle:
+                mensaje = bytes(notify_data).decode("utf-8").strip()
+                procesar_mensaje(mensaje)
+
+    def conectado(self):
+        return self.role is not None
+
+    def send(self, texto):
+        if self.role == "server":
+            self.ble.gatts_notify(self.conn_handle, self._tx_handle, texto + "\r\n")
+        elif self.role == "client":
+            self.ble.gattc_write(self.conn_handle, self._c_rx_handle, texto + "\r\n", 0)
+
+
+chat = ChatBLE()
+chat.start()
+
+poll_teclado = select.poll()
+poll_teclado.register(sys.stdin, select.POLLIN)
+
+print("Chat BLE. Escribe un número para que el otro ESP32 lo reciba y parpadee su LED.")
+
+while True:
+    eventos = poll_teclado.poll(50)
+    if eventos:
+        texto = sys.stdin.readline().strip()
+        if texto:
+            if chat.conectado():
+                chat.send(texto)
+                print("Yo> ", texto)
+            else:
+                print("(Aún no conectado, espera...)")
+    time.sleep(0.05)
